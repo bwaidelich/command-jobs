@@ -63,7 +63,7 @@ $cli
             if (!empty($cmdArguments)) {
                 $cmd = CommandWithArguments::fromParts($cmdArguments);
             } else {
-                $cmdArgument = new QuestionHelper()->ask($input, $output, new Question('The command to execute (command and arguments, separated by spaces): '));
+                $cmdArgument = (new QuestionHelper())->ask($input, $output, new Question('The command to execute (command and arguments, separated by spaces): '));
                 if ($cmdArgument === null) {
                     $output->writeln('<error>Missing command, aborting</error>');
                     return Command::FAILURE;
@@ -141,7 +141,7 @@ function createApp(InputInterface $input, OutputInterface $output): CommandJobsA
         }
         $dsn = resolveEnvPlaceholders($config['commandResults']['options']['dsn']);
         try {
-            $connection = DriverManager::getConnection(new DsnParser()->parse($dsn));
+            $connection = DriverManager::getConnection((new DsnParser())->parse($dsn));
         } catch (Throwable $e) {
             throw new RuntimeException('Could not connect to database: ' . $e->getMessage());
         }

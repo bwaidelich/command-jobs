@@ -44,3 +44,6 @@ jobs:
 
     - name: Run test suite
       run: composer run-script test
+
+    - name: Check that the CLI starts
+      run: php bin/command-jobs list

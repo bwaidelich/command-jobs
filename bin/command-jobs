@@ -24,9 +24,12 @@ use wwwision\commandJobs\commandDefinition\CommandDefinitionId;
 use wwwision\commandJobs\commandDefinition\CommandDefinitionOptions;
 use wwwision\commandJobs\commandDefinition\CommandWithArguments;
 use wwwision\commandJobs\CommandJobsApp;
+use wwwision\commandJobs\commandJobsEvent\CommandExecuted;
 use wwwision\commandJobs\commandJobsEvent\CommandJobsEvent;
 use wwwision\commandJobs\commandJobsEvent\CommandJobsEventSeverity;
+use wwwision\commandJobs\commandJobsEvent\RunStarted;
 use wwwision\commandJobs\ports\commandDefinitionRepository\YamlCommandDefinitionRepository;
+use wwwision\commandJobs\ports\commandExecutor\CommandInterrupted;
 use wwwision\commandJobs\ports\commandExecutor\SymfonyProcessCommandExecutor;
 use wwwision\commandJobs\ports\commandJobRepository\YamlCommandJobRepository;
 use wwwision\commandJobs\ports\commandResultRepository\DbalCommandResultRepository;
@@ -43,7 +46,12 @@ $cli
         ->addOption('stop-on-error', mode: InputOption::VALUE_NONE, description: 'Intercept execution upon errors')
         ->addOption('no-wait', mode: InputOption::VALUE_NONE, description: 'Exit without running any jobs if another run is active, instead of waiting for it')
         ->setCode(function (InputInterface $input, OutputInterface $output): int {
-            $commandResults = createApp($input, $output, withLock: true)->runPendingJobs($input->getOption('stop-on-error') ?? false, wait: !$input->getOption('no-wait'));
+            try {
+                $commandResults = createApp($input, $output, forRun: true)->runPendingJobs($input->getOption('stop-on-error') ?? false, wait: !$input->getOption('no-wait'));
+            } catch (CommandInterrupted $e) {
+                $output->writeln(sprintf('<error>run stopped (%s)</error>', lcfirst($e->getMessage())));
+                return 128 + $e->signal;
+            }
             return $commandResults->hasFailed() ? Command::FAILURE : Command::SUCCESS;
         });
 $cli
@@ -111,7 +119,7 @@ $cli
 
 $cli->run();
 
-function createApp(InputInterface $input, OutputInterface $output, bool $withLock = false): CommandJobsApp
+function createApp(InputInterface $input, OutputInterface $output, bool $forRun = false): CommandJobsApp
 {
     $dsn = (string)getenv('COMMAND_JOBS_DSN');
     $rootPath = rtrim($input->getOption('root') ?? (rtrim(getcwd(), '/') . '/command-jobs'), '/');
@@ -172,12 +180,21 @@ function createApp(InputInterface $input, OutputInterface $output, bool $withLoc
         throw new RuntimeException(sprintf('Unsupported "commandResults.storage" type "%s", allowed values are: "database", "filesystem"', $storage));
     }
 
-    $runLock = $withLock ? $createRunLock() : null;
+    $runLock = $forRun ? $createRunLock() : null;
+    $receivedSignal = null;
+    $throwIfInterrupted = static function () use (&$receivedSignal) {
+        if ($receivedSignal !== null) {
+            throw new CommandInterrupted($receivedSignal);
+        }
+    };
     $app = new CommandJobsApp(
         commandDefinitionRepository: new YamlCommandDefinitionRepository($rootPath . '/commandDefinitions.yaml'),
         commandJobRepository: new YamlCommandJobRepository($rootPath . '/commandJobs.yaml'),
         commandResultRepository: $commandResultRepository,
-        commandExecutor: new SymfonyProcessCommandExecutor($runLock !== null ? $runLock->renew(...) : null),
+        commandExecutor: new SymfonyProcessCommandExecutor(static function () use ($runLock, $throwIfInterrupted) {
+            $throwIfInterrupted();
+            $runLock?->renew();
+        }),
         clock: new class implements ClockInterface {
             public function now(): DateTimeImmutable
             {
@@ -197,6 +214,22 @@ function createApp(InputInterface $input, OutputInterface $output, bool $withLoc
         };
         $output->writeln(sprintf('<%s>%s</>', $tag, $event));
     });
+    if ($forRun && function_exists('pcntl_signal')) {
+        // Signals only set a flag, such that the running command is stopped and its result is stored before the run ends.
+        // They are not handled before the run has started, because there is nothing to clean up while waiting for another run
+        $app->onEvent(static function (CommandJobsEvent $event) use (&$receivedSignal, $throwIfInterrupted) {
+            if ($event instanceof RunStarted) {
+                pcntl_async_signals(true);
+                foreach ([SIGINT, SIGTERM] as $signal) {
+                    pcntl_signal($signal, static function (int $signal) use (&$receivedSignal) {
+                        $receivedSignal ??= $signal;
+                    });
+                }
+            } elseif ($event instanceof CommandExecuted) {
+                $throwIfInterrupted();
+            }
+        });
+    }
     return $app;
 }
 

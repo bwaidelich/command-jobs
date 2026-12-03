@@ -64,6 +64,52 @@ final class RunCommandTest extends TestCase
         self::assertSame('x', file_get_contents($this->directory . '/executions'));
     }
 
+    public static function signal_dataProvider(): iterable
+    {
+        yield 'SIGINT' => ['signal' => 2];
+        yield 'SIGTERM' => ['signal' => 15];
+    }
+
+    #[DataProvider('signal_dataProvider')]
+    public function test_interrupted_run_stops_the_command_and_releases_the_lock(int $signal): void
+    {
+        if (!extension_loaded('pcntl')) {
+            self::markTestSkipped('The pcntl extension is required');
+        }
+        $this->prepareSlowJob('database');
+        file_put_contents($this->directory . '/root/commandJobs.yaml', Yaml::dump(['20260101000001' => 'slow', '20260101000002' => 'slow']));
+        $run1 = $this->startRunAndWaitForJob();
+        $run1->signal($signal);
+        $run1->wait();
+
+        self::assertSame(128 + $signal, $run1->getExitCode());
+        self::assertStringContainsString('run stopped (interrupted by signal ' . $signal . ')', $run1->getOutput());
+        self::assertSame('x', file_get_contents($this->directory . '/executions'));
+
+        $run2 = $this->cli('run', '--no-wait');
+        $run2->mustRun();
+        self::assertStringContainsString('run ended (2 succeeded, 0 failed)', $run2->getOutput());
+        self::assertSame('xxx', file_get_contents($this->directory . '/executions'));
+        self::assertSame('..', file_get_contents($this->directory . '/completions'));
+    }
+
+    public function test_waiting_run_can_be_interrupted_without_affecting_the_active_run(): void
+    {
+        $this->prepareSlowJob('database');
+        $run1 = $this->startRunAndWaitForJob();
+        $run2 = $this->cli('run');
+        $run2->start();
+        $run2->waitUntil(static fn (string $type, string $output) => str_contains($output, 'waiting'));
+        $run2->signal(15);
+        $end = microtime(true) + 1;
+        while ($run2->isRunning() && microtime(true) < $end) {
+            usleep(10_000);
+        }
+        self::assertFalse($run2->isRunning());
+        self::assertSame(0, $run1->wait());
+        self::assertSame('x', file_get_contents($this->directory . '/executions'));
+    }
+
     public function test_run_uses_the_configured_lock(): void
     {
         $this->writeConfig('filesystem', ['dsn' => 'flock://' . $this->directory . '/custom-lock', 'name' => 'some-name']);
@@ -89,7 +135,7 @@ final class RunCommandTest extends TestCase
             self::markTestSkipped('The pdo_sqlite extension is required');
         }
         $this->writeConfig($storage);
-        $code = sprintf('file_put_contents(%s, "x", FILE_APPEND); sleep(2);', var_export($this->directory . '/executions', true));
+        $code = sprintf('file_put_contents(%s, "x", FILE_APPEND); sleep(2); file_put_contents(%s, ".", FILE_APPEND);', var_export($this->directory . '/executions', true), var_export($this->directory . '/completions', true));
         $this->cli('add-definition', '--', 'slow', 'Slow command', PHP_BINARY, '-r', $code)->mustRun();
         $this->cli('add-job', 'slow')->mustRun();
     }

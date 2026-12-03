@@ -36,7 +36,8 @@
     "doctrine/dbal": "^4.3"
   },
   "suggest": {
-    "doctrine/dbal": "Required for the database adapter"
+    "doctrine/dbal": "Required for the database adapter",
+    "ext-pcntl": "Allows runs to be stopped gracefully"
   },
   "autoload": {
     "psr-4": {

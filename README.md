@@ -73,7 +73,7 @@ By default, the name of the lock is derived from the location of the command res
 - the same results file has a different path on each server. Otherwise, their runs can overlap
 
 > [!NOTE]  
-> Some locks require additional packages, for example `symfony/cache` for Redis
+> Some locks require additional packages. For Redis that is `symfony/cache` and either the `redis` PHP extension or `predis/predis`
 
 ### Options
 
@@ -131,7 +131,7 @@ Options:
 The `run` command executes pending jobs one after another and waits for each of them to finish. To prevent long-running jobs (e.g. backfills or reindexing) from blocking a deployment, they can be put in a separate [root](#root):
 
 ```bash
-vendor/bin/command-jobs add-definition --root=command-jobs-deferred --timeout=0 products.reindex "Rebuilds the product search index" bin/reindex products
+vendor/bin/command-jobs add-definition --root=command-jobs-deferred --timeout=3600 products.reindex "Rebuilds the product search index" bin/reindex products
 vendor/bin/command-jobs add-job --root=command-jobs-deferred products.reindex
 ```
 
@@ -146,7 +146,7 @@ With `--no-wait`, nothing happens if the previous run is still active.
 Each root has its own configuration, definitions, jobs and results. There is no guaranteed order between jobs of different roots, so a job must not rely on a job from another root.
 
 > [!IMPORTANT]
-> - Commands are aborted after 60 seconds by default. Use the `--timeout` option of `add-definition` to change that limit, or `--timeout=0` to disable it
+> - Commands are aborted after 60 seconds by default. Use the `--timeout` option of `add-definition` to specify a generous limit. `--timeout=0` disables it, but then a command that hangs blocks all following runs of the same root until it is stopped manually
 > - If the results are [stored in a database](#store-command-results-in-a-database), specify a different `tableName` for each root. Otherwise, the roots wait for each other and jobs that happen to have the same id could be skipped
 
 ## Locking
@@ -155,8 +155,18 @@ Only one `run` at a time can execute jobs that share the same command results, e
 
 Locks that are stored in a database or in Redis expire after 60 seconds. They are renewed regularly while a command is running, so jobs can take longer than that. This has two consequences:
 
-- If a run is killed, other runs have to wait for up to a minute before they can continue
+- If a run is killed forcefully, other runs have to wait for up to a minute before they can continue
 - If the lock storage is unavailable for too long, the lock can be lost. In this case the current job is completed and its result is stored, but no further jobs are executed and the `run` command fails
+
+### Interrupted runs
+
+If a run is stopped via `SIGINT` (Ctrl-C) or `SIGTERM` (for example by a cancelled deployment or a container that is shut down), the running command is terminated and gets 5 seconds to finish gracefully. The job is stored as failed, the lock is released and no further jobs are executed. This requires the `pcntl` PHP extension.
+
+> [!IMPORTANT]
+> Jobs that were interrupted are executed again with the next run, so commands should be safe to be repeated.
+> If a run is killed forcefully (`SIGKILL`), or if the `pcntl` extension is missing, the command might even continue to run in the background while the next run starts it again
+
+### PHP API
 
 When using the PHP API, a lock has to be passed to the `CommandJobsApp` explicitly. In order for it to be renewed, it has to be passed to the command executor, too:
 

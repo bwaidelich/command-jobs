@@ -92,6 +92,36 @@ Options:
   -v|vv|vvv, --verbose  Increase the verbosity of messages: 1 for normal output, 2 for more verbose output and 3 for debug
 ```
 
+## Long-running jobs
+
+The `run` command executes pending jobs one after another and waits for each of them to finish. To prevent long-running jobs (e.g. backfills or reindexing) from blocking a deployment, they can be put in a separate [root](#root):
+
+```bash
+vendor/bin/command-jobs add-definition --root=command-jobs-deferred --timeout=0 products.reindex "Rebuilds the product search index" bin/reindex products
+vendor/bin/command-jobs add-job --root=command-jobs-deferred products.reindex
+```
+
+Those jobs are ignored by the regular `run` command and have to be executed separately, for example via cron, systemd or a Kubernetes Job:
+
+```bash
+vendor/bin/command-jobs run --root=command-jobs-deferred
+```
+
+Each root has its own configuration, definitions, jobs and results. There is no guaranteed order between jobs of different roots, so a job must not rely on a job from another root.
+
+> [!IMPORTANT]
+> - Commands are aborted after 60 seconds by default. Use the `--timeout` option of `add-definition` to change that limit, or `--timeout=0` to disable it
+> - If the results are [stored in a database](#store-command-results-in-a-database), specify a different `tableName` for each root. Otherwise, jobs that happen to have the same id could be skipped
+> - Concurrent runs of the same root are not prevented and can lead to jobs being executed multiple times
+
+To avoid concurrent runs on a single server, `flock` can be used (if it is available). With `-n` it exits with an error code if a previous run is still active:
+
+```bash
+flock -n /tmp/command-jobs-deferred.lock vendor/bin/command-jobs run --root=command-jobs-deferred
+```
+
+With multiple servers, make sure that only one of them executes the jobs at a time, for example via `concurrencyPolicy: Forbid` for a Kubernetes CronJob.
+
 ## Concepts
 
 ### Command Definition

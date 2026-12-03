@@ -52,6 +52,29 @@ commandResults:
 > [!NOTE]  
 > If the `database` storage is configured, the `doctrine/dbal` package has to be installed
 
+### Configure the lock
+
+Runs that share their command results never overlap, see [Locking](#locking). This works without any configuration:
+
+- with the `filesystem` storage, a file lock is used that is located in a `.command-jobs-lock` folder next to the command results
+- with the `database` storage, the lock is stored in a table `command_jobs_lock` in the same database
+
+To use a different lock, any [DSN supported by symfony/lock](https://symfony.com/doc/current/lock.html) can be specified:
+
+```yaml
+lock:
+  dsn: '%env(LOCK_DSN)%' # for example "redis://localhost" or "flock:///some/path"
+  name: my-project # optional
+```
+
+By default, the name of the lock is derived from the location of the command results (database and table name, or path of the file). Specify a `name` if
+
+- multiple projects share the same lock storage and their database and table names are identical. Otherwise, they wait for each other
+- the same results file has a different path on each server. Otherwise, their runs can overlap
+
+> [!NOTE]  
+> Some locks require additional packages, for example `symfony/cache` for Redis
+
 ### Options
 
 #### `root`
@@ -72,6 +95,16 @@ It might make sense to stop processing of those jobs entirely in this case:
 vendor/bin/command-jobs run --stop-on-error
 ```
 
+#### `no-wait`
+
+If another run is active, the `run` command waits for it to finish and then executes the jobs that are still pending. With the `--no-wait` option it exits immediately instead, without running any jobs and with exit code `0`:
+
+```bash
+vendor/bin/command-jobs run --no-wait
+```
+
+This is useful for cron jobs, for example. It should not be used if a deployment relies on the jobs being executed.
+
 #### default options
 
 The `run` command supports default options that control verbosity and styling of the output:
@@ -83,6 +116,7 @@ Usage:
 Options:
   -r, --root=ROOT       Root directory
       --stop-on-error   Intercept execution upon errors
+      --no-wait         Exit without running any jobs if another run is active, instead of waiting for it
   -h, --help            Display help for the given command. When no command is given display help for the list command
       --silent          Do not output any message
   -q, --quiet           Only errors are displayed. All other output is suppressed
@@ -104,23 +138,37 @@ vendor/bin/command-jobs add-job --root=command-jobs-deferred products.reindex
 Those jobs are ignored by the regular `run` command and have to be executed separately, for example via cron, systemd or a Kubernetes Job:
 
 ```bash
-vendor/bin/command-jobs run --root=command-jobs-deferred
+vendor/bin/command-jobs run --root=command-jobs-deferred --no-wait
 ```
+
+With `--no-wait`, nothing happens if the previous run is still active.
 
 Each root has its own configuration, definitions, jobs and results. There is no guaranteed order between jobs of different roots, so a job must not rely on a job from another root.
 
 > [!IMPORTANT]
 > - Commands are aborted after 60 seconds by default. Use the `--timeout` option of `add-definition` to change that limit, or `--timeout=0` to disable it
-> - If the results are [stored in a database](#store-command-results-in-a-database), specify a different `tableName` for each root. Otherwise, jobs that happen to have the same id could be skipped
-> - Concurrent runs of the same root are not prevented and can lead to jobs being executed multiple times
+> - If the results are [stored in a database](#store-command-results-in-a-database), specify a different `tableName` for each root. Otherwise, the roots wait for each other and jobs that happen to have the same id could be skipped
 
-To avoid concurrent runs on a single server, `flock` can be used (if it is available). With `-n` it exits with an error code if a previous run is still active:
+## Locking
 
-```bash
-flock -n /tmp/command-jobs-deferred.lock vendor/bin/command-jobs run --root=command-jobs-deferred
+Only one `run` at a time can execute jobs that share the same command results, even across multiple servers if the results are stored in a database. Other runs wait for it to finish, unless the [`--no-wait`](#no-wait) option is specified.
+
+Locks that are stored in a database or in Redis expire after 60 seconds. They are renewed regularly while a command is running, so jobs can take longer than that. This has two consequences:
+
+- If a run is killed, other runs have to wait for up to a minute before they can continue
+- If the lock storage is unavailable for too long, the lock can be lost. In this case the current job is completed and its result is stored, but no further jobs are executed and the `run` command fails
+
+When using the PHP API, a lock has to be passed to the `CommandJobsApp` explicitly. In order for it to be renewed, it has to be passed to the command executor, too:
+
+```php
+$runLock = new SymfonyRunLock($store, 'some-name');
+$app = new CommandJobsApp(
+    // ...
+    commandExecutor: new SymfonyProcessCommandExecutor($runLock->renew(...)),
+    // ...
+    runLock: $runLock,
+);
 ```
-
-With multiple servers, make sure that only one of them executes the jobs at a time, for example via `concurrencyPolicy: Forbid` for a Kubernetes CronJob.
 
 ## Concepts
 

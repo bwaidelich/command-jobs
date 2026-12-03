@@ -18,13 +18,17 @@ use wwwision\commandJobs\commandJob\CommandJobId;
 use wwwision\commandJobs\commandJobsEvent\CommandExecuted;
 use wwwision\commandJobs\commandJobsEvent\CommandJobsEvent;
 use wwwision\commandJobs\commandJobsEvent\RunEnded;
+use wwwision\commandJobs\commandJobsEvent\RunSkipped;
 use wwwision\commandJobs\commandJobsEvent\RunStarted;
+use wwwision\commandJobs\commandJobsEvent\RunWaiting;
 use wwwision\commandJobs\commandResult\CommandResult;
 use wwwision\commandJobs\commandResult\CommandResults;
 use wwwision\commandJobs\ports\commandDefinitionRepository\CommandDefinitionRepository;
 use wwwision\commandJobs\ports\commandExecutor\CommandExecutor;
 use wwwision\commandJobs\ports\commandJobRepository\CommandJobRepository;
 use wwwision\commandJobs\ports\commandResultRepository\CommandResultRepository;
+use wwwision\commandJobs\ports\runLock\RunLock;
+use wwwision\commandJobs\ports\runLock\RunLockLost;
 
 final class CommandJobsApp
 {
@@ -39,6 +43,7 @@ final class CommandJobsApp
         private readonly CommandResultRepository $commandResultRepository,
         private readonly CommandExecutor $commandExecutor,
         private readonly ClockInterface $clock,
+        private readonly RunLock|null $runLock = null,
     ) {
     }
 
@@ -58,7 +63,30 @@ final class CommandJobsApp
         return $this->commandDefinitionRepository->getAll()->map(fn (CommandDefinition $commandDefinition) => $commandDefinition->id->value);
     }
 
-    public function runPendingJobs(bool $stopOnError): CommandResults
+    /**
+     * @param bool $wait Whether to wait if another run is active. Otherwise, no jobs are executed in this case (only applies if a {@see RunLock} is configured)
+     */
+    public function runPendingJobs(bool $stopOnError, bool $wait = true): CommandResults
+    {
+        if ($this->runLock === null) {
+            return $this->executePendingJobs($stopOnError);
+        }
+        if (!$this->runLock->tryAcquire()) {
+            if (!$wait) {
+                $this->dispatch(new RunSkipped());
+                return CommandResults::fromArray([]);
+            }
+            $this->dispatch(new RunWaiting());
+            $this->runLock->acquire();
+        }
+        try {
+            return $this->executePendingJobs($stopOnError);
+        } finally {
+            $this->runLock->release();
+        }
+    }
+
+    private function executePendingJobs(bool $stopOnError): CommandResults
     {
         $appliedCommands = $this->commandResultRepository->getAll()->withoutFailed()->getCommandJobIds();
         $pendingCommands = $this->commandJobRepository->getAll()->filter(fn (CommandJob $commandJob) => !$appliedCommands->contain($commandJob->id));
@@ -69,6 +97,9 @@ final class CommandJobsApp
             $commandResults[] = $commandResult;
             if ($stopOnError && !$commandResult->success) {
                 break;
+            }
+            if ($this->runLock !== null && !$this->runLock->isHeld()) {
+                throw new RunLockLost(sprintf('The lock was lost while running job "%s", stopping because another run might be active', $commandJob->id->value), 1796297400);
             }
         }
         $result = CommandResults::fromArray($commandResults);

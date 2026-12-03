@@ -14,6 +14,10 @@ use Symfony\Component\Console\Input\InputOption;
 use Symfony\Component\Console\Output\OutputInterface;
 use Symfony\Component\Console\Question\ChoiceQuestion;
 use Symfony\Component\Console\Question\Question;
+use Symfony\Component\Lock\PersistingStoreInterface;
+use Symfony\Component\Lock\Store\DoctrineDbalStore;
+use Symfony\Component\Lock\Store\FlockStore;
+use Symfony\Component\Lock\Store\StoreFactory;
 use Symfony\Component\Yaml\Yaml;
 use Webmozart\Assert\Assert;
 use wwwision\commandJobs\commandDefinition\CommandDefinitionId;
@@ -27,6 +31,7 @@ use wwwision\commandJobs\ports\commandExecutor\SymfonyProcessCommandExecutor;
 use wwwision\commandJobs\ports\commandJobRepository\YamlCommandJobRepository;
 use wwwision\commandJobs\ports\commandResultRepository\DbalCommandResultRepository;
 use wwwision\commandJobs\ports\commandResultRepository\YamlCommandResultRepository;
+use wwwision\commandJobs\ports\runLock\SymfonyRunLock;
 
 include $_composer_autoload_path ?? (__DIR__ . '/../vendor/autoload.php');
 
@@ -36,8 +41,9 @@ $cli
         ->setDescription('Run pending commands')
         ->addOption('root', 'r', InputOption::VALUE_REQUIRED, 'Root directory')
         ->addOption('stop-on-error', mode: InputOption::VALUE_NONE, description: 'Intercept execution upon errors')
+        ->addOption('no-wait', mode: InputOption::VALUE_NONE, description: 'Exit without running any jobs if another run is active, instead of waiting for it')
         ->setCode(function (InputInterface $input, OutputInterface $output): int {
-            $commandResults = createApp($input, $output)->runPendingJobs($input->getOption('stop-on-error') ?? false);
+            $commandResults = createApp($input, $output, withLock: true)->runPendingJobs($input->getOption('stop-on-error') ?? false, wait: !$input->getOption('no-wait'));
             return $commandResults->hasFailed() ? Command::FAILURE : Command::SUCCESS;
         });
 $cli
@@ -105,7 +111,7 @@ $cli
 
 $cli->run();
 
-function createApp(InputInterface $input, OutputInterface $output): CommandJobsApp
+function createApp(InputInterface $input, OutputInterface $output, bool $withLock = false): CommandJobsApp
 {
     $dsn = (string)getenv('COMMAND_JOBS_DSN');
     $rootPath = rtrim($input->getOption('root') ?? (rtrim(getcwd(), '/') . '/command-jobs'), '/');
@@ -147,24 +153,38 @@ function createApp(InputInterface $input, OutputInterface $output): CommandJobsA
         }
         $commandResultsTableName = !empty($config['commandResults']['options']['tableName']) ? resolveEnvPlaceholders($config['commandResults']['options']['tableName']) : 'command_jobs_results';
         $commandResultRepository = new DbalCommandResultRepository($connection, $commandResultsTableName);
+        $createRunLock = static fn () => createRunLock(
+            $config['lock'] ?? [],
+            static fn () => $connection->getDatabase() . '.' . $commandResultsTableName,
+            static fn () => new DoctrineDbalStore($connection, ['db_table' => 'command_jobs_lock'], initialTtl: 60),
+            // Closing the connection leads to a new one being established with the next query
+            $connection->close(...),
+        );
     } elseif ($storage === 'filesystem') {
         $yamlFilePath = !empty($config['commandResults']['options']['path']) ? resolveEnvPlaceholders($config['commandResults']['options']['path']) : $rootPath . '/commandResults.yaml';
         $commandResultRepository = new YamlCommandResultRepository($yamlFilePath);
+        $createRunLock = static fn () => createRunLock(
+            $config['lock'] ?? [],
+            static fn () => realpath($yamlFilePath),
+            static fn () => createFileLockStore(dirname(realpath($yamlFilePath)) . '/.command-jobs-lock'),
+        );
     } else {
         throw new RuntimeException(sprintf('Unsupported "commandResults.storage" type "%s", allowed values are: "database", "filesystem"', $storage));
     }
 
+    $runLock = $withLock ? $createRunLock() : null;
     $app = new CommandJobsApp(
         commandDefinitionRepository: new YamlCommandDefinitionRepository($rootPath . '/commandDefinitions.yaml'),
         commandJobRepository: new YamlCommandJobRepository($rootPath . '/commandJobs.yaml'),
         commandResultRepository: $commandResultRepository,
-        commandExecutor: new SymfonyProcessCommandExecutor(),
+        commandExecutor: new SymfonyProcessCommandExecutor($runLock !== null ? $runLock->renew(...) : null),
         clock: new class implements ClockInterface {
             public function now(): DateTimeImmutable
             {
                 return new DateTimeImmutable();
             }
-        }
+        },
+        runLock: $runLock,
     );
     $app->onEvent(function (CommandJobsEvent $event) use ($output) {
         if ($event->severity() === CommandJobsEventSeverity::DEBUG && !$output->isVerbose()) {
@@ -178,6 +198,39 @@ function createApp(InputInterface $input, OutputInterface $output): CommandJobsA
         $output->writeln(sprintf('<%s>%s</>', $tag, $event));
     });
     return $app;
+}
+
+/**
+ * @param array{dsn?: string, name?: string} $lockConfig
+ * @param Closure(): string $defaultName identifies the storage of the command results, because runs that share their results must not overlap
+ * @param Closure(): PersistingStoreInterface $createDefaultStore
+ */
+function createRunLock(array $lockConfig, Closure $defaultName, Closure $createDefaultStore, Closure|null $onDefaultStoreError = null): SymfonyRunLock
+{
+    $name = !empty($lockConfig['name']) ? resolveEnvPlaceholders($lockConfig['name']) : $defaultName();
+    if ($name === '') {
+        throw new RuntimeException('The "lock.name" configuration must not resolve to an empty value');
+    }
+    $name = 'command-jobs-' . hash('xxh128', $name);
+    if (!isset($lockConfig['dsn'])) {
+        return new SymfonyRunLock($createDefaultStore(), $name, onRenewalError: $onDefaultStoreError);
+    }
+    $dsn = resolveEnvPlaceholders($lockConfig['dsn']);
+    if ($dsn === '') {
+        throw new RuntimeException('The "lock.dsn" configuration must not resolve to an empty value');
+    }
+    return new SymfonyRunLock(StoreFactory::createStore($dsn), $name);
+}
+
+function createFileLockStore(string $lockPath): FlockStore
+{
+    if (!is_dir($lockPath) && !@mkdir($lockPath, 0777, true) && !is_dir($lockPath)) {
+        throw new RuntimeException(sprintf('Lock directory "%s" could not be created. Make sure that its parent directory is writable or specify a different location via "lock.dsn", e.g. "flock:///some/path"', $lockPath));
+    }
+    if (!file_exists($lockPath . '/.gitignore')) {
+        file_put_contents($lockPath . '/.gitignore', '*');
+    }
+    return new FlockStore($lockPath);
 }
 
 function resolveEnvPlaceholders(string $value): string {

@@ -49,7 +49,14 @@ final readonly class DbalCommandResultRepository implements CommandResultReposit
             $table->addColumn('success', Types::BOOLEAN, ['notnull' => true]);
             $table->addColumn('output', Types::TEXT, ['notnull' => true]);
             $table->addIndex(['command_job_id', 'command_definition_id']);
-            $schemaManager->createTable($table);
+            try {
+                $schemaManager->createTable($table);
+            } catch (DbalException $e) {
+                // Ignore the error if the table was created by another process in the meantime
+                if (!$this->connection->createSchemaManager()->tablesExist([$this->tableName])) {
+                    throw $e;
+                }
+            }
         } catch (DbalException $e) {
             throw new RuntimeException(sprintf('Failed to create table %s: %s', $this->tableName, $e->getMessage()), 1759142550, $e);
         }

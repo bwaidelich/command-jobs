@@ -54,26 +54,7 @@ commandResults:
 
 ### Configure the lock
 
-Runs that share their command results never overlap, see [Locking](#locking). This works without any configuration:
-
-- with the `filesystem` storage, a file lock is used that is located in a `.command-jobs-lock` folder next to the command results
-- with the `database` storage, the lock is stored in a table `command_jobs_lock` in the same database
-
-To use a different lock, any [DSN supported by symfony/lock](https://symfony.com/doc/current/lock.html) can be specified:
-
-```yaml
-lock:
-  dsn: '%env(LOCK_DSN)%' # for example "redis://localhost" or "flock:///some/path"
-  name: my-project # optional
-```
-
-By default, the name of the lock is derived from the location of the command results (database and table name, or path of the file). Specify a `name` if
-
-- multiple projects share the same lock storage and their database and table names are identical. Otherwise, they wait for each other
-- the same results file has a different path on each server. Otherwise, their runs can overlap
-
-> [!NOTE]  
-> Some locks require additional packages. For Redis that is `symfony/cache` and either the `redis` PHP extension or `predis/predis`
+Overlapping runs are prevented by default, without any configuration. See [Locking](#locking) for details and how to use a different lock.
 
 ### Options
 
@@ -151,12 +132,43 @@ Each root has its own configuration, definitions, jobs and results. There is no 
 
 ## Locking
 
-Only one `run` at a time can execute jobs that share the same command results, even across multiple servers if the results are stored in a database. Other runs wait for it to finish, unless the [`--no-wait`](#no-wait) option is specified.
+Every `run` acquires a lock automatically, no configuration is needed. If another run is active, it waits until that one is finished, without a time limit, and then executes the jobs that are still pending. With the [`--no-wait`](#no-wait) option it exits immediately instead.
 
-Locks that are stored in a database or in Redis expire after 60 seconds. They are renewed regularly while a command is running, so jobs can take longer than that. This has two consequences:
+By default, the lock depends on the configured storage of the command results:
+
+| Result storage         | Default lock                                                             | Prevents overlapping runs                |
+|------------------------|--------------------------------------------------------------------------|------------------------------------------|
+| `filesystem` (default) | File in a `.command-jobs-lock` folder next to the command results        | on the same server                       |
+| `database`             | Row in a `command_jobs_lock` table in the same database (created on demand) | on all servers that use this database |
+
+Only runs that share their command results block each other. [Separate roots](#long-running-jobs) with their own results file or table can run at the same time.
+
+### Use a different lock
+
+Any [DSN supported by symfony/lock](https://symfony.com/doc/current/lock.html) can be specified in the `config.yaml` file:
+
+```yaml
+lock:
+  dsn: '%env(LOCK_DSN)%' # for example "redis://localhost" or "flock:///some/path"
+  name: my-project # optional
+```
+
+By default, the name of the lock is derived from the location of the command results (database and table name, or path of the file). Specify a `name` if
+
+- multiple projects share the same lock storage and their database and table names are identical. Otherwise, they wait for each other
+- the same results file has a different path on each server. Otherwise, their runs can overlap
+
+> [!NOTE]  
+> Some locks require additional packages. For Redis that is `symfony/cache` and either the `redis` PHP extension or `predis/predis`
+
+### Expiration
+
+Locks that are stored in a database or in Redis expire after 60 seconds. They are renewed every 15 seconds while a command is running, so jobs can take longer than that. This has two consequences:
 
 - If a run is killed forcefully, other runs have to wait for up to a minute before they can continue
 - If the lock storage is unavailable for too long, the lock can be lost. In this case the current job is completed and its result is stored, but no further jobs are executed and the `run` command fails
+
+File locks don't expire. If a run is killed forcefully, its lock is released as soon as the command that it started has ended, too.
 
 ### Interrupted runs
 
@@ -164,21 +176,22 @@ If a run is stopped via `SIGINT` (Ctrl-C) or `SIGTERM` (for example by a cancell
 
 > [!IMPORTANT]
 > Jobs that were interrupted are executed again with the next run, so commands should be safe to be repeated.
-> If a run is killed forcefully (`SIGKILL`), or if the `pcntl` extension is missing, the command might even continue to run in the background while the next run starts it again
+> If a run is killed forcefully (`SIGKILL`), or if the `pcntl` extension is missing, the command might continue to run in the background. With a lock that expires, the next run can then start the same command while it is still running
 
 ### PHP API
 
-When using the PHP API, a lock has to be passed to the `CommandJobsApp` explicitly. In order for it to be renewed, it has to be passed to the command executor, too:
+When using the PHP API, there is no default lock. It has to be passed to the `CommandJobsApp`:
 
 ```php
-$runLock = new SymfonyRunLock($store, 'some-name');
 $app = new CommandJobsApp(
     // ...
-    commandExecutor: new SymfonyProcessCommandExecutor($runLock->renew(...)),
-    // ...
-    runLock: $runLock,
+    runLock: new SymfonyRunLock($store, 'some-name'),
 );
 ```
+
+A run can be stopped with `$app->interrupt()`, for example from a signal handler. `runPendingJobs()` throws a `RunInterrupted` exception in this case.
+
+Custom command executors should implement the `ObservableCommandExecutor` interface. Otherwise, the lock is not renewed while a command is running, and commands are completed before an interrupted run stops.
 
 ## Concepts
 

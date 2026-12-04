@@ -11,26 +11,26 @@ use Throwable;
 use wwwision\commandJobs\commandDefinition\CommandDefinitionOptions;
 use wwwision\commandJobs\commandDefinition\CommandWithArguments;
 
-final readonly class SymfonyProcessCommandExecutor implements CommandExecutor
+final class SymfonyProcessCommandExecutor implements ObservableCommandExecutor
 {
     /**
-     * Number of seconds a command has to terminate gracefully if it is stopped by the callback
+     * Number of seconds a command has to terminate gracefully if it is stopped because an event handler threw an exception
      */
     private const GRACE_PERIOD = 5;
 
     /**
-     * @param Closure(): void|null $whileRunning Invoked before a command is started and frequently while it is running, e.g. to renew a lock. If it throws an exception, the command is stopped
+     * @var array<Closure(CommandExecutorEvent): void>
      */
-    public function __construct(
-        private Closure|null $whileRunning = null,
-    ) {
+    private array $eventHandlers = [];
+
+    public function onEvent(Closure $callback): void
+    {
+        $this->eventHandlers[] = $callback;
     }
 
     public function run(CommandWithArguments $command, CommandDefinitionOptions $options): string
     {
-        if ($this->whileRunning !== null) {
-            ($this->whileRunning)();
-        }
+        $this->dispatch(new CommandHeartbeat());
         $process = new Process($command->toArray());
         if ($options->timeout !== null) {
             $process->setTimeout($options->timeout);
@@ -46,14 +46,12 @@ final readonly class SymfonyProcessCommandExecutor implements CommandExecutor
         });
         while ($process->isRunning()) {
             $process->checkTimeout();
-            if ($this->whileRunning !== null) {
-                try {
-                    ($this->whileRunning)();
-                } catch (Throwable $e) {
-                    $stopping = true;
-                    $process->stop(self::GRACE_PERIOD);
-                    throw $e;
-                }
+            try {
+                $this->dispatch(new CommandHeartbeat());
+            } catch (Throwable $e) {
+                $stopping = true;
+                $process->stop(self::GRACE_PERIOD);
+                throw $e;
             }
             // Only pause if there is nothing to read, in order not to slow down commands with a lot of output
             if (!$receivedOutput) {
@@ -66,5 +64,12 @@ final readonly class SymfonyProcessCommandExecutor implements CommandExecutor
             throw new RuntimeException($process->getOutput());
         }
         return $process->getOutput();
+    }
+
+    private function dispatch(CommandExecutorEvent $event): void
+    {
+        foreach ($this->eventHandlers as $eventHandler) {
+            $eventHandler($event);
+        }
     }
 }

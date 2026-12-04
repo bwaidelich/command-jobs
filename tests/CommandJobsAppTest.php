@@ -28,12 +28,16 @@ use wwwision\commandJobs\commandResult\CommandResult;
 use wwwision\commandJobs\commandResult\CommandResults;
 use wwwision\commandJobs\ports\commandDefinitionRepository\CommandDefinitionRepository;
 use wwwision\commandJobs\ports\commandExecutor\CommandExecutor;
+use wwwision\commandJobs\ports\commandExecutor\CommandHeartbeat;
+use wwwision\commandJobs\ports\commandExecutor\ObservableCommandExecutor;
 use wwwision\commandJobs\ports\commandJobRepository\CommandJobRepository;
 use wwwision\commandJobs\ports\commandResultRepository\CommandResultRepository;
 use wwwision\commandJobs\ports\runLock\RunLock;
 use wwwision\commandJobs\ports\runLock\RunLockLost;
+use wwwision\commandJobs\RunInterrupted;
 
 #[CoversClass(CommandJobsApp::class)]
+#[CoversClass(RunInterrupted::class)]
 #[CoversClass(RunSkipped::class)]
 #[CoversClass(RunWaiting::class)]
 final class CommandJobsAppTest extends TestCase
@@ -112,6 +116,84 @@ final class CommandJobsAppTest extends TestCase
         self::assertSame(['tryAcquire', 'release'], $lock->calls);
     }
 
+    public function test_heartbeats_renew_the_lock(): void
+    {
+        $lock = $this->createLock();
+        $this->createApp($lock, self::createObservableExecutor())->runPendingJobs(stopOnError: false);
+
+        self::assertSame(['tryAcquire', 'renew', 'renew', 'isHeld', 'renew', 'renew', 'isHeld', 'release'], $lock->calls);
+    }
+
+    public function test_heartbeats_of_other_apps_that_share_the_executor_are_ignored(): void
+    {
+        $executor = self::createObservableExecutor();
+        $lock = $this->createLock();
+        $this->createApp($lock, $executor);
+        $this->createApp(null, $executor)->runPendingJobs(stopOnError: false);
+
+        self::assertSame([], $lock->calls);
+    }
+
+    public function test_interrupt_stops_the_command_and_the_run(): void
+    {
+        $lock = $this->createLock();
+        $app = null;
+        $app = $this->createApp($lock, self::createObservableExecutor(static function () use (&$app) {
+            $app->interrupt();
+        }));
+        self::assertRunIsInterrupted($app);
+
+        self::assertCount(1, $this->storedResults);
+        self::assertFalse($this->storedResults[0]->success);
+        self::assertSame('The run was interrupted', $this->storedResults[0]->output);
+        self::assertSame('release', end($lock->calls));
+    }
+
+    public function test_interrupt_completes_the_command_if_the_executor_is_not_observable(): void
+    {
+        $app = null;
+        $executor = $this->createStub(CommandExecutor::class);
+        $executor->method('run')->willReturnCallback(static function () use (&$app) {
+            $app->interrupt();
+            return 'completed';
+        });
+        $app = $this->createApp(null, $executor);
+        self::assertRunIsInterrupted($app);
+
+        self::assertCount(1, $this->storedResults);
+        self::assertTrue($this->storedResults[0]->success);
+    }
+
+    public function test_no_jobs_are_executed_if_the_run_was_interrupted_while_waiting(): void
+    {
+        $app = null;
+        $lock = $this->createLock(available: false, onAcquire: static function () use (&$app) {
+            $app->interrupt();
+        });
+        $app = $this->createApp($lock);
+        self::assertRunIsInterrupted($app);
+
+        self::assertSame([], $this->storedResults);
+        self::assertSame(['tryAcquire', 'acquire', 'release'], $lock->calls);
+    }
+
+    public function test_interrupt_has_no_effect_if_no_run_is_active(): void
+    {
+        $app = $this->createApp(null);
+        $app->interrupt();
+
+        self::assertCount(2, $app->runPendingJobs(stopOnError: false));
+    }
+
+    private static function assertRunIsInterrupted(CommandJobsApp $app): void
+    {
+        try {
+            $app->runPendingJobs(stopOnError: false);
+            self::fail('Expected exception was not thrown');
+        } catch (RunInterrupted) {
+        }
+    }
+
     /**
      * @return list<class-string<CommandJobsEvent>>
      */
@@ -167,7 +249,44 @@ final class CommandJobsAppTest extends TestCase
         };
     }
 
-    private function createApp(RunLock|null $lock): CommandJobsApp
+    /**
+     * @param Closure(): void|null $whileRunning invoked between two heartbeats
+     */
+    private static function createObservableExecutor(Closure|null $whileRunning = null): ObservableCommandExecutor
+    {
+        return new class ($whileRunning) implements ObservableCommandExecutor {
+            /** @var list<Closure> */
+            private array $callbacks = [];
+
+            public function __construct(private readonly Closure|null $whileRunning)
+            {
+            }
+
+            public function onEvent(Closure $callback): void
+            {
+                $this->callbacks[] = $callback;
+            }
+
+            public function run(CommandWithArguments $command, CommandDefinitionOptions $options): string
+            {
+                $this->heartbeat();
+                if ($this->whileRunning !== null) {
+                    ($this->whileRunning)();
+                }
+                $this->heartbeat();
+                return 'completed';
+            }
+
+            private function heartbeat(): void
+            {
+                foreach ($this->callbacks as $callback) {
+                    $callback(new CommandHeartbeat());
+                }
+            }
+        };
+    }
+
+    private function createApp(RunLock|null $lock, CommandExecutor|null $executor = null): CommandJobsApp
     {
         $definitionId = CommandDefinitionId::fromString('some-definition');
         $definition = new CommandDefinition($definitionId, 'Some description', CommandWithArguments::fromParts(['some-command']), CommandDefinitionOptions::create());
@@ -186,7 +305,7 @@ final class CommandJobsAppTest extends TestCase
         });
         $clock = $this->createStub(ClockInterface::class);
         $clock->method('now')->willReturn(new DateTimeImmutable());
-        $app = new CommandJobsApp($definitionRepository, $jobRepository, $resultRepository, $this->createStub(CommandExecutor::class), $clock, $lock);
+        $app = new CommandJobsApp($definitionRepository, $jobRepository, $resultRepository, $executor ?? $this->createStub(CommandExecutor::class), $clock, $lock);
         $app->onEvent(function (CommandJobsEvent $event): void {
             $this->events[] = $event::class;
         });

@@ -83,7 +83,7 @@ final class RunCommandTest extends TestCase
         $run1->wait();
 
         self::assertSame(128 + $signal, $run1->getExitCode());
-        self::assertStringContainsString('run stopped (interrupted by signal ' . $signal . ')', $run1->getOutput());
+        self::assertStringContainsString('run stopped (received signal ' . $signal . ')', $run1->getOutput());
         self::assertSame('x', file_get_contents($this->directory . '/executions'));
 
         $run2 = $this->cli('run', '--no-wait');
